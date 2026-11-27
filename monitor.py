@@ -48,8 +48,8 @@ def load_config() -> dict:
     # Bulutda (GitHub Actions) sozlamalar maxfiy o'zgaruvchilardan olinadi.
     if os.environ.get("TELEGRAM_BOT_TOKEN"):
         cfg = {
-            "telegram_bot_token": os.environ["TELEGRAM_BOT_TOKEN"],
-            "telegram_chat_id": os.environ.get("TELEGRAM_CHAT_ID", ""),
+            "telegram_bot_token": os.environ["TELEGRAM_BOT_TOKEN"].strip(),
+            "telegram_chat_id": os.environ.get("TELEGRAM_CHAT_ID", "").strip(),
             "interval_minutes": os.environ.get("INTERVAL_MINUTES", 10),
         }
     elif CONFIG_FILE.exists():
@@ -91,7 +91,7 @@ def page_text(raw_html: str) -> str:
     return re.sub(r"\s+", " ", body).strip()
 
 
-def send_telegram(cfg: dict, text: str) -> None:
+def send_telegram(cfg: dict, text: str) -> bool:
     url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
     data = urllib.parse.urlencode({
         "chat_id": cfg["telegram_chat_id"],
@@ -101,19 +101,22 @@ def send_telegram(cfg: dict, text: str) -> None:
     try:
         with urllib.request.urlopen(url, data=data, timeout=30) as resp:
             result = json.loads(resp.read())
-        if not result.get("ok"):
-            log(f"Telegram xatosi: {result}")
+        if result.get("ok"):
+            return True
+        log(f"Telegram xatosi: {result}")
     except urllib.error.HTTPError as e:
         log(f"Telegram HTTP xatosi {e.code}: {e.read().decode(errors='replace')}")
     except Exception as e:  # tarmoq xatosi - keyingi safar yana urinadi
         log(f"Telegram'ga yuborib bo'lmadi: {e}")
+    return False
 
 
-def check_once(cfg: dict, state: dict) -> None:
+def check_once(cfg: dict, state: dict) -> bool:
+    """True qaytarsa holatni saqlash mumkin; False - xabar yetkazilmadi, holat saqlanmasin."""
     try:
         raw = fetch_page()
     except Exception as e:
-        state["errors"] = state.get("errors", 0) + 1
+        state["errors"] = state.get("errors", 0) + 1  # xatolar soni saqlanadi
         log(f"Sahifani o'qib bo'lmadi ({state['errors']}-marta): {e}")
         if state["errors"] == ERROR_ALERT_AFTER:
             send_telegram(cfg, f"⚠️ Navbat sayti {ERROR_ALERT_AFTER} marta ketma-ket ochilmadi.\n"
@@ -130,27 +133,32 @@ def check_once(cfg: dict, state: dict) -> None:
     prev_digest = state.get("digest")
     prev_suspended = state.get("suspended")
 
+    delivered = True
     if prev_digest is None:
         log(f"Birinchi tekshiruv. To'xtatilgan: {suspended}. Holat saqlandi.")
-        send_telegram(cfg, "🤖 Kuzatuv boshlandi.\n"
+        delivered = send_telegram(cfg, "🤖 Kuzatuv boshlandi.\n"
                            f"Hozirgi holat: {'⛔ tizim to‘xtatilgan' if suspended else '🟢 to‘xtatilganlik xabari yo‘q'}\n"
                            f"{TARGET_URL}")
     elif suspended != prev_suspended and not suspended:
         log("MUHIM: to'xtatilganlik xabari yo'qoldi!")
-        send_telegram(cfg, "🚨🚨 NAVBAT TIZIMI OCHILGAN BO'LISHI MUMKIN!\n"
+        delivered = send_telegram(cfg, "🚨🚨 NAVBAT TIZIMI OCHILGAN BO'LISHI MUMKIN!\n"
                            "\"Tizim vaqtincha to'xtatilgan\" degan e'lon sahifadan yo'qoldi.\n"
                            f"Tezda tekshiring: {TARGET_URL}\n\n"
                            f"Sahifa boshi:\n{text[:600]}")
     elif suspended != prev_suspended and suspended:
         log("Tizim yana to'xtatildi.")
-        send_telegram(cfg, f"⛔ Navbat tizimi yana to'xtatildi.\n{TARGET_URL}")
+        delivered = send_telegram(cfg, f"⛔ Navbat tizimi yana to'xtatildi.\n{TARGET_URL}")
     elif digest != prev_digest:
         log("Sahifa matni o'zgardi.")
-        send_telegram(cfg, "🔔 Navbat sahifasida o'zgarish bor.\n"
+        delivered = send_telegram(cfg, "🔔 Navbat sahifasida o'zgarish bor.\n"
                            f"To'xtatilgan e'lon hali ham turibdi: {'ha' if suspended else 'yo‘q'}\n"
                            f"{TARGET_URL}\n\nSahifa boshi:\n{text[:600]}")
     else:
         log(f"O'zgarish yo'q. To'xtatilgan: {suspended}")
+
+    if not delivered:
+        log("Xabar yetkazilmadi - holat saqlanmaydi, keyingi tekshiruvda qayta yuboriladi.")
+        return False
 
     if digest != prev_digest:
         SNAPSHOT_DIR.mkdir(exist_ok=True)
@@ -158,6 +166,7 @@ def check_once(cfg: dict, state: dict) -> None:
 
     # Vaqt saqlanmaydi: holat faqat haqiqiy o'zgarishda o'zgarsin (bulutda ortiqcha commit bo'lmasin).
     state.update(digest=digest, suspended=suspended)
+    return True
 
 
 def main() -> None:
@@ -176,14 +185,17 @@ def main() -> None:
 
     state = load_state()
     if args.once:
-        check_once(cfg, state)
+        if not check_once(cfg, state):
+            sys.exit(1)  # GitHub'da qizil belgi chiqsin, holat saqlanmaydi
         save_state(state)
         return
 
     log(f"Kuzatuv boshlandi, har {cfg['interval_minutes']} daqiqada tekshiriladi. To'xtatish: Ctrl+C")
     while True:
-        check_once(cfg, state)
-        save_state(state)
+        if check_once(cfg, state):
+            save_state(state)
+        else:
+            state = load_state()  # yetkazilmagan o'zgarish keyingi safar qayta yuboriladi
         time.sleep(cfg["interval_minutes"] * 60)
 
 
