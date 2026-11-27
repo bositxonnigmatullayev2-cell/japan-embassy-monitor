@@ -1,0 +1,5 @@
+{
+  "telegram_bot_token": "PASTE_BOT_TOKEN_FROM_BOTFATHER",
+  "telegram_chat_id": "PASTE_CHANNEL_ID_OR_@USERNAME",
+  "interval_minutes": 10
+}

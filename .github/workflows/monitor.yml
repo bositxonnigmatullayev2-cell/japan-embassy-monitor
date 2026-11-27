@@ -1,0 +1,44 @@
+name: Navbat kuzatuvi
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # har 10 daqiqada (GitHub ba'zan bir necha daqiqa kechiktiradi)
+  workflow_dispatch:          # qo'lda ishga tushirish tugmasi
+
+permissions:
+  contents: write
+
+concurrency:
+  group: monitor
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sahifani tekshirish
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python monitor.py --once
+
+      - name: Holatni saqlash
+        run: |
+          git config user.name "monitor-bot"
+          git config user.email "monitor-bot@users.noreply.github.com"
+          git add state.json snapshots/
+          if ! git diff --cached --quiet; then
+            git commit -m "Holat yangilandi"
+            git push
+          elif [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt 2592000 ]; then
+            # GitHub 60 kun faolsiz repodagi jadvalni o'chiradi, oyiga bir marta "tirik" commit
+            git commit --allow-empty -m "Keepalive"
+            git push
+          fi

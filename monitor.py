@@ -1,0 +1,194 @@
+"""
+Yaponiya elchixonasi (Toshkent) onlayn navbat sahifasini kuzatuvchi bot.
+
+Sahifa o'zgarsa yoki "tizim to'xtatilgan" xabari yo'qolsa, Telegram'ga xabar yuboradi.
+Faqat bitta sahifani, kam chastotada o'qiydi. Navbat band qilmaydi, hech narsa yubormaydi.
+
+Ishga tushirish:
+    python monitor.py          # doimiy kuzatuv
+    python monitor.py --once   # bitta tekshiruv
+    python monitor.py --test   # Telegram'ga sinov xabari
+"""
+
+import argparse
+import hashlib
+import html
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_FILE = BASE_DIR / "config.json"
+STATE_FILE = BASE_DIR / "state.json"
+SNAPSHOT_DIR = BASE_DIR / "snapshots"
+LOG_FILE = BASE_DIR / "monitor.log"
+
+TARGET_URL = "https://uzembassyryouji.rsvsys.jp/"
+# Hozirgi "to'xtatilgan" e'lonidagi kalit iboralar (yaponcha, ruscha, o'zbekcha).
+SUSPENDED_MARKERS = ["一時停止", "приостановили", "vaqtincha to‘xtatildi"]
+MIN_INTERVAL_MINUTES = 5  # elchixona serveriga ortiqcha yuk bermaslik uchun
+ERROR_ALERT_AFTER = 6     # ketma-ket shuncha xatodan keyin ogohlantirish
+
+
+def log(msg: str) -> None:
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
+    print(line, flush=True)
+    with LOG_FILE.open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def load_config() -> dict:
+    # Bulutda (GitHub Actions) sozlamalar maxfiy o'zgaruvchilardan olinadi.
+    if os.environ.get("TELEGRAM_BOT_TOKEN"):
+        cfg = {
+            "telegram_bot_token": os.environ["TELEGRAM_BOT_TOKEN"],
+            "telegram_chat_id": os.environ.get("TELEGRAM_CHAT_ID", ""),
+            "interval_minutes": os.environ.get("INTERVAL_MINUTES", 10),
+        }
+    elif CONFIG_FILE.exists():
+        cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    else:
+        sys.exit("config.json topilmadi. config.example.json dan nusxa oling va to'ldiring.")
+    for key in ("telegram_bot_token", "telegram_chat_id"):
+        if not str(cfg.get(key, "")).strip() or "PASTE" in str(cfg.get(key)):
+            sys.exit(f"config.json ichida '{key}' to'ldirilmagan.")
+    cfg["interval_minutes"] = max(MIN_INTERVAL_MINUTES, int(cfg.get("interval_minutes", 10)))
+    return cfg
+
+
+def load_state() -> dict:
+    if STATE_FILE.exists():
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    return {}
+
+
+def save_state(state: dict) -> None:
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def fetch_page() -> str:
+    req = urllib.request.Request(
+        TARGET_URL,
+        headers={"User-Agent": "Mozilla/5.0 (personal appointment-status notifier)"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def page_text(raw_html: str) -> str:
+    """HTML dan matnni ajratadi; tokenlar, skriptlar kabi har safar o'zgaradigan qismlarni tashlaydi."""
+    body = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", raw_html)
+    body = re.sub(r"(?is)<input[^>]*>", " ", body)  # csrf kabi yashirin maydonlar
+    body = re.sub(r"(?s)<[^>]+>", " ", body)
+    body = html.unescape(body)
+    return re.sub(r"\s+", " ", body).strip()
+
+
+def send_telegram(cfg: dict, text: str) -> None:
+    url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
+    data = urllib.parse.urlencode({
+        "chat_id": cfg["telegram_chat_id"],
+        "text": text,
+        "disable_web_page_preview": "true",
+    }).encode()
+    try:
+        with urllib.request.urlopen(url, data=data, timeout=30) as resp:
+            result = json.loads(resp.read())
+        if not result.get("ok"):
+            log(f"Telegram xatosi: {result}")
+    except urllib.error.HTTPError as e:
+        log(f"Telegram HTTP xatosi {e.code}: {e.read().decode(errors='replace')}")
+    except Exception as e:  # tarmoq xatosi - keyingi safar yana urinadi
+        log(f"Telegram'ga yuborib bo'lmadi: {e}")
+
+
+def check_once(cfg: dict, state: dict) -> None:
+    try:
+        raw = fetch_page()
+    except Exception as e:
+        state["errors"] = state.get("errors", 0) + 1
+        log(f"Sahifani o'qib bo'lmadi ({state['errors']}-marta): {e}")
+        if state["errors"] == ERROR_ALERT_AFTER:
+            send_telegram(cfg, f"⚠️ Navbat sayti {ERROR_ALERT_AFTER} marta ketma-ket ochilmadi.\n"
+                               f"Oxirgi xato: {e}\n{TARGET_URL}")
+        return
+
+    if state.get("errors", 0) >= ERROR_ALERT_AFTER:
+        send_telegram(cfg, "✅ Navbat sayti yana ochilyapti. Kuzatuv davom etmoqda.")
+    state["errors"] = 0
+
+    text = page_text(raw)
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    suspended = any(m in text for m in SUSPENDED_MARKERS)
+    prev_digest = state.get("digest")
+    prev_suspended = state.get("suspended")
+
+    if prev_digest is None:
+        log(f"Birinchi tekshiruv. To'xtatilgan: {suspended}. Holat saqlandi.")
+        send_telegram(cfg, "🤖 Kuzatuv boshlandi.\n"
+                           f"Hozirgi holat: {'⛔ tizim to‘xtatilgan' if suspended else '🟢 to‘xtatilganlik xabari yo‘q'}\n"
+                           f"{TARGET_URL}")
+    elif suspended != prev_suspended and not suspended:
+        log("MUHIM: to'xtatilganlik xabari yo'qoldi!")
+        send_telegram(cfg, "🚨🚨 NAVBAT TIZIMI OCHILGAN BO'LISHI MUMKIN!\n"
+                           "\"Tizim vaqtincha to'xtatilgan\" degan e'lon sahifadan yo'qoldi.\n"
+                           f"Tezda tekshiring: {TARGET_URL}\n\n"
+                           f"Sahifa boshi:\n{text[:600]}")
+    elif suspended != prev_suspended and suspended:
+        log("Tizim yana to'xtatildi.")
+        send_telegram(cfg, f"⛔ Navbat tizimi yana to'xtatildi.\n{TARGET_URL}")
+    elif digest != prev_digest:
+        log("Sahifa matni o'zgardi.")
+        send_telegram(cfg, "🔔 Navbat sahifasida o'zgarish bor.\n"
+                           f"To'xtatilgan e'lon hali ham turibdi: {'ha' if suspended else 'yo‘q'}\n"
+                           f"{TARGET_URL}\n\nSahifa boshi:\n{text[:600]}")
+    else:
+        log(f"O'zgarish yo'q. To'xtatilgan: {suspended}")
+
+    if digest != prev_digest:
+        SNAPSHOT_DIR.mkdir(exist_ok=True)
+        (SNAPSHOT_DIR / f"rsvsys_{datetime.now():%Y%m%d_%H%M%S}.html").write_text(raw, encoding="utf-8")
+
+    # Vaqt saqlanmaydi: holat faqat haqiqiy o'zgarishda o'zgarsin (bulutda ortiqcha commit bo'lmasin).
+    state.update(digest=digest, suspended=suspended)
+
+
+def main() -> None:
+    # Windows konsoli (cp1251) yaponcha/emoji belgilarda yiqilmasligi uchun
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--once", action="store_true", help="bitta tekshiruv")
+    parser.add_argument("--test", action="store_true", help="Telegram sinov xabari")
+    args = parser.parse_args()
+
+    cfg = load_config()
+    if args.test:
+        send_telegram(cfg, "✅ Sinov: bot ishlayapti va kanalga yoza oladi.")
+        log("Sinov xabari yuborildi (agar kanalda ko'rinsa, sozlama to'g'ri).")
+        return
+
+    state = load_state()
+    if args.once:
+        check_once(cfg, state)
+        save_state(state)
+        return
+
+    log(f"Kuzatuv boshlandi, har {cfg['interval_minutes']} daqiqada tekshiriladi. To'xtatish: Ctrl+C")
+    while True:
+        check_once(cfg, state)
+        save_state(state)
+        time.sleep(cfg["interval_minutes"] * 60)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        log("Kuzatuv to'xtatildi.")
