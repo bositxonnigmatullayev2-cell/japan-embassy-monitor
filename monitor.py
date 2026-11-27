@@ -21,7 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -91,6 +91,47 @@ def page_text(raw_html: str) -> str:
     return re.sub(r"\s+", " ", body).strip()
 
 
+DATE_PATTERNS = [
+    r"\b20\d{2}[/.-]\d{1,2}[/.-]\d{1,2}\b",          # 2026/12/03, 2026-12-03
+    r"\b\d{1,2}[./]\d{1,2}[./]20\d{2}\b",             # 03.12.2026
+    r"(?:20\d{2}年)?\d{1,2}月\d{1,2}日(?:\s*[（(][月火水木金土日][)）])?",  # 12月3日（水）
+]
+TIME_PATTERN = r"(?<![\d:])(?:[01]?\d|2[0-3])[:：][0-5]\d(?:\s*[-~〜－]\s*(?:[01]?\d|2[0-3])[:：][0-5]\d)?(?![\d:])"
+
+
+def extract_dates_times(text: str, limit: int = 25) -> tuple[list[str], list[str]]:
+    """Sahifa matnidan sana va soatlarni (takrorlarsiz, tartib bilan) ajratadi."""
+    def uniq(items):
+        seen, out = set(), []
+        for x in items:
+            x = re.sub(r"\s+", "", x)
+            if x not in seen:
+                seen.add(x)
+                out.append(x)
+        return out[:limit]
+    found = sorted((m.start(), m.group(0)) for p in DATE_PATTERNS for m in re.finditer(p, text))
+    dates = uniq(d for _, d in found)  # sahifadagi tartibda
+    times = uniq(m.group(0) for m in re.finditer(TIME_PATTERN, text))
+    return dates, times
+
+
+def dates_block(text: str) -> str:
+    dates, times = extract_dates_times(text)
+    if not dates and not times:
+        return ("📅 Sahifada sana/soat ko'rinmadi. Bo'sh vaqtlar akkauntga kirgandan keyin "
+                "ko'rinishi mumkin – saytga kirib tekshiring.")
+    lines = []
+    if dates:
+        lines.append("📅 Sahifadagi sanalar: " + ", ".join(dates))
+    if times:
+        lines.append("🕐 Sahifadagi soatlar: " + ", ".join(times))
+    return "\n".join(lines)
+
+
+def now_tashkent() -> str:
+    return datetime.now(timezone(timedelta(hours=5))).strftime("%Y-%m-%d %H:%M")
+
+
 def send_telegram(cfg: dict, text: str) -> bool:
     url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
     data = urllib.parse.urlencode({
@@ -121,7 +162,7 @@ def check_once(cfg: dict, state: dict) -> bool:
         if state["errors"] == ERROR_ALERT_AFTER:
             send_telegram(cfg, f"⚠️ Navbat sayti {ERROR_ALERT_AFTER} marta ketma-ket ochilmadi.\n"
                                f"Oxirgi xato: {e}\n{TARGET_URL}")
-        return
+        return True  # xatolar soni saqlansin
 
     if state.get("errors", 0) >= ERROR_ALERT_AFTER:
         send_telegram(cfg, "✅ Navbat sayti yana ochilyapti. Kuzatuv davom etmoqda.")
@@ -143,8 +184,10 @@ def check_once(cfg: dict, state: dict) -> bool:
         log("MUHIM: to'xtatilganlik xabari yo'qoldi!")
         delivered = send_telegram(cfg, "🚨🚨 NAVBAT TIZIMI OCHILGAN BO'LISHI MUMKIN!\n"
                            "\"Tizim vaqtincha to'xtatilgan\" degan e'lon sahifadan yo'qoldi.\n"
+                           f"⏱ Aniqlangan vaqt: {now_tashkent()} (Toshkent)\n"
                            f"Tezda tekshiring: {TARGET_URL}\n\n"
-                           f"Sahifa boshi:\n{text[:600]}")
+                           f"{dates_block(text)}\n\n"
+                           f"Sahifa boshi:\n{text[:1500]}")
     elif suspended != prev_suspended and suspended:
         log("Tizim yana to'xtatildi.")
         delivered = send_telegram(cfg, f"⛔ Navbat tizimi yana to'xtatildi.\n{TARGET_URL}")
@@ -152,7 +195,9 @@ def check_once(cfg: dict, state: dict) -> bool:
         log("Sahifa matni o'zgardi.")
         delivered = send_telegram(cfg, "🔔 Navbat sahifasida o'zgarish bor.\n"
                            f"To'xtatilgan e'lon hali ham turibdi: {'ha' if suspended else 'yo‘q'}\n"
-                           f"{TARGET_URL}\n\nSahifa boshi:\n{text[:600]}")
+                           f"⏱ Aniqlangan vaqt: {now_tashkent()} (Toshkent)\n"
+                           f"{TARGET_URL}\n\n{dates_block(text)}\n\n"
+                           f"Sahifa boshi:\n{text[:1500]}")
     else:
         log(f"O'zgarish yo'q. To'xtatilgan: {suspended}")
 
