@@ -2,7 +2,7 @@ name: Navbat kuzatuvi
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # har 10 daqiqada (GitHub ba'zan bir necha daqiqa kechiktiradi)
+    - cron: "*/5 * * * *"    # har 5 daqiqada (GitHub ba'zan bir necha daqiqa kechiktiradi)
   workflow_dispatch:          # qo'lda ishga tushirish tugmasi
 
 permissions:
