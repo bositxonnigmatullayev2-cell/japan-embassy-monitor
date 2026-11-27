@@ -35,6 +35,7 @@ TARGET_URL = "https://uzembassyryouji.rsvsys.jp/"
 SUSPENDED_MARKERS = ["一時停止", "приостановили", "vaqtincha to‘xtatildi"]
 MIN_INTERVAL_MINUTES = 5  # elchixona serveriga ortiqcha yuk bermaslik uchun
 ERROR_ALERT_AFTER = 6     # ketma-ket shuncha xatodan keyin ogohlantirish
+REPORT_HOUR = 9           # kunlik hisobot soati (Toshkent vaqti)
 
 
 def log(msg: str) -> None:
@@ -132,13 +133,16 @@ def now_tashkent() -> str:
     return datetime.now(timezone(timedelta(hours=5))).strftime("%Y-%m-%d %H:%M")
 
 
-def send_telegram(cfg: dict, text: str) -> bool:
+def send_telegram(cfg: dict, text: str, reply_to: int | None = None) -> bool:
     url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
-    data = urllib.parse.urlencode({
+    fields = {
         "chat_id": cfg["telegram_chat_id"],
         "text": text,
         "disable_web_page_preview": "true",
-    }).encode()
+    }
+    if reply_to:
+        fields["reply_to_message_id"] = reply_to
+    data = urllib.parse.urlencode(fields).encode()
     try:
         with urllib.request.urlopen(url, data=data, timeout=30) as resp:
             result = json.loads(resp.read())
@@ -211,7 +215,55 @@ def check_once(cfg: dict, state: dict) -> bool:
 
     # Vaqt saqlanmaydi: holat faqat haqiqiy o'zgarishda o'zgarsin (bulutda ortiqcha commit bo'lmasin).
     state.update(digest=digest, suspended=suspended)
+    daily_report(cfg, state, suspended)
+    answer_status_commands(cfg, state, suspended)
     return True
+
+
+def status_line(suspended: bool) -> str:
+    return ("⛔ Navbat tizimi hali ham to‘xtatilgan." if suspended
+            else "🟢 \"To‘xtatilgan\" e’loni sahifada yo‘q – saytni tekshiring!")
+
+
+def daily_report(cfg: dict, state: dict, suspended: bool) -> None:
+    """Har kuni Toshkent vaqti bilan 9:00 dan keyingi birinchi tekshiruvda 'tirikman' xabari."""
+    now = datetime.now(timezone(timedelta(hours=5)))
+    today = now.date().isoformat()
+    if now.hour < REPORT_HOUR or state.get("last_report") == today:
+        return
+    if send_telegram(cfg, f"✅ Kunlik hisobot ({now:%d.%m.%Y}): bot ishlayapti.\n"
+                          f"{status_line(suspended)}\n"
+                          f"Kanalga /holat deb yozsangiz, joriy holatni yuboraman.\n{TARGET_URL}"):
+        state["last_report"] = today
+
+
+def answer_status_commands(cfg: dict, state: dict, suspended: bool) -> None:
+    """Kanalga yozilgan /holat buyrug'iga javob beradi (keyingi tekshiruvda)."""
+    try:
+        params = urllib.parse.urlencode({
+            "offset": state.get("tg_offset", 0),
+            "timeout": 0,
+            "allowed_updates": json.dumps(["channel_post", "message"]),
+        })
+        url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/getUpdates?{params}"
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            updates = json.loads(resp.read()).get("result", [])
+    except Exception as e:
+        log(f"/holat buyruqlarini o'qib bo'lmadi: {e}")
+        return
+
+    target = str(cfg["telegram_chat_id"]).lstrip("@").lower()
+    for upd in updates:
+        post = upd.get("channel_post") or upd.get("message") or {}
+        chat = post.get("chat", {})
+        is_our_chat = target in (str(chat.get("id", "")), str(chat.get("username", "")).lower())
+        command = post.get("text", "").strip().lower().split("@")[0]
+        if is_our_chat and command in ("/holat", "holat", "/status"):
+            if not send_telegram(cfg, f"📊 Holat ({now_tashkent()} Toshkent):\n{status_line(suspended)}\n"
+                                      f"Bot taxminan har 5 daqiqada tekshiryapti.\n{TARGET_URL}",
+                                 reply_to=post.get("message_id")):
+                return  # offset surilmaydi - keyingi safar yana javob beriladi
+        state["tg_offset"] = upd["update_id"] + 1
 
 
 def main() -> None:
