@@ -1,44 +1,135 @@
 name: Navbat kuzatuvi
 
+# GitHub jadvali (cron) ishonchsiz: ko'pincha soatlab kechikadi yoki umuman ishlamaydi.
+# Shuning uchun bitta ishga tushirish ~5.5 soat uzluksiz ishlab, har 10 daqiqada tekshiradi,
+# tugashi bilan esa o'zini qaytadan ishga tushiradi (zanjir).
+# Jadval faqat zaxira: zanjir qandaydir sabab bilan uzilsa, uni qayta boshlaydi.
+# To'xtatish: GitHub -> Actions -> "Navbat kuzatuvi" -> "..." -> Disable workflow,
+# keyin ishlab turgan run'ni "Cancel" qiling (bekor qilingan run o'zini qayta ishga tushirmaydi).
+
 on:
   schedule:
-    - cron: "*/5 * * * *"    # har 5 daqiqada (GitHub ba'zan bir necha daqiqa kechiktiradi)
-  workflow_dispatch:          # qo'lda ishga tushirish tugmasi
+    - cron: "17 */2 * * *"   # zaxira: har 2 soatda (zanjir ishlayotgan bo'lsa, navbatda kutib turadi)
+  workflow_dispatch:          # qo'lda ishga tushirish tugmasi va zanjirning davomi
 
 permissions:
-  contents: write
+  contents: write   # state.json ni saqlash uchun
+  actions: write    # o'zini qayta ishga tushirish uchun
 
 concurrency:
   group: monitor
-  cancel-in-progress: false
+  cancel-in-progress: false   # bir vaqtda faqat bitta kuzatuv ishlaydi
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 358      # GitHub chegarasi 360 daqiqa; asosiy chegara pastdagi qadamda
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Navbatda kutgan run eski commit bilan emas, eng so'nggi holat bilan boshlasin
+          ref: ${{ github.ref_name }}
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Sahifani tekshirish
+      - name: Har 10 daqiqada tekshirish (~5.5 soat)
+        # Qadam chegarasi: oshib ketsa faqat shu qadam xato bo'ladi, job bekor qilinmaydi,
+        # shuning uchun pastdagi "saqlash" va "zanjirni davom ettirish" baribir ishlaydi.
+        timeout-minutes: 340
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python monitor.py --once
-
-      - name: Holatni saqlash
+          INTERVAL_SECONDS: "600"
+          RUN_SECONDS: "19500"
+          FAIL_LIMIT: "3"
         run: |
           git config user.name "monitor-bot"
           git config user.email "monitor-bot@users.noreply.github.com"
-          git add state.json snapshots/
-          if ! git diff --cached --quiet; then
-            git commit -m "Holat yangilandi"
-            git push
-          elif [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt 2592000 ]; then
-            # GitHub 60 kun faolsiz repodagi jadvalni o'chiradi, oyiga bir marta "tirik" commit
-            git commit --allow-empty -m "Keepalive"
-            git push
+
+          push_state() {
+            # Mahalliy commit GitHub'dan oldinda bo'lsa - yuborish (oldingi muvaffaqiyatsiz urinishlar ham)
+            [ -z "$(git rev-list '@{u}..HEAD' 2>/dev/null)" ] && return 0
+            for i in 1 2 3; do
+              # Holat faylida ziddiyat bo'lsa, shu run'dagi (eng yangi) holat ustun
+              if timeout 60 git pull -q --rebase -X theirs; then
+                timeout 60 git push -q && return 0
+              else
+                git rebase --abort 2>/dev/null || true
+              fi
+              sleep 10
+            done
+            echo "::warning::Holatni GitHub'ga saqlab bo'lmadi, keyingi tekshiruvda yana urinadi"
+            return 0
+          }
+
+          save_state() {
+            git add state.json snapshots/
+            if ! git diff --cached --quiet; then
+              git commit -q -m "Holat yangilandi"
+            fi
+            push_state
+          }
+
+          start=$(date +%s)
+          fails=0
+          max_fails=0
+          while :; do
+            echo "=== Tekshiruv: $(TZ=Asia/Tashkent date '+%Y-%m-%d %H:%M') (Toshkent)"
+            # monitor.py xabar yetkaza olmasa 1 qaytaradi va holatni saqlamaydi -
+            # zanjir to'xtamasin, keyingi tekshiruvda qayta urinadi.
+            if timeout 180 python monitor.py --once; then
+              fails=0
+            else
+              fails=$((fails + 1))
+              [ "$fails" -gt "$max_fails" ] && max_fails=$fails
+              echo "::warning::Tekshiruv muvaffaqiyatsiz (${fails}-marta ketma-ket)"
+            fi
+            save_state
+            elapsed=$(( $(date +%s) - start ))
+            if [ $(( elapsed + INTERVAL_SECONDS )) -ge "$RUN_SECONDS" ]; then
+              break
+            fi
+            sleep "$INTERVAL_SECONDS"
+          done
+
+          # Ko'p marta ketma-ket xato bo'lgan bo'lsa, run qizil bo'lib ko'rinsin (zanjir baribir davom etadi)
+          if [ "$max_fails" -ge "$FAIL_LIMIT" ]; then
+            echo "::error::Tekshiruv ${max_fails} marta ketma-ket muvaffaqiyatsiz bo'ldi (Telegram yoki sayt bilan muammo)"
+            exit 1
           fi
+
+      - name: Oxirgi holatni saqlash
+        if: ${{ !cancelled() }}
+        run: |
+          git add state.json snapshots/ 2>/dev/null || true
+          git diff --cached --quiet || git commit -q -m "Holat yangilandi"
+          # GitHub 60 kun faolsiz repoda jadvalni o'chiradi - oyiga bir marta "tirik" commit
+          if [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt 2592000 ]; then
+            git commit --allow-empty -q -m "Keepalive"
+          fi
+          if [ -n "$(git rev-list '@{u}..HEAD' 2>/dev/null)" ]; then
+            for i in 1 2 3; do
+              if timeout 60 git pull -q --rebase -X theirs; then
+                timeout 60 git push -q && exit 0
+              else
+                git rebase --abort 2>/dev/null || true
+              fi
+              sleep 10
+            done
+            echo "::warning::Oxirgi holatni saqlab bo'lmadi"
+          fi
+
+      - name: Zanjirni davom ettirish (o'zini qayta ishga tushirish)
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in 1 2 3 4 5; do
+            gh workflow run monitor.yml --ref "${{ github.ref_name }}" --repo "${{ github.repository }}" && exit 0
+            echo "Qayta ishga tushirib bo'lmadi, ${i}-urinish. Kutilmoqda..."
+            sleep 20
+          done
+          echo "::error::Zanjirni davom ettirib bo'lmadi - zaxira jadval (har 2 soat) qayta boshlaydi"
+          exit 1

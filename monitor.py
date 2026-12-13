@@ -66,7 +66,11 @@ def load_config() -> dict:
 
 def load_state() -> dict:
     if STATE_FILE.exists():
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        try:
+            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            # Buzilgan fayl tekshiruvlarni to'xtatib qo'ymasin
+            log(f"state.json buzilgan ({e}), holat noldan boshlanadi.")
     return {}
 
 
@@ -260,7 +264,7 @@ def answer_status_commands(cfg: dict, state: dict, suspended: bool) -> None:
         command = post.get("text", "").strip().lower().split("@")[0]
         if is_our_chat and command in ("/holat", "holat", "/status"):
             if not send_telegram(cfg, f"📊 Holat ({now_tashkent()} Toshkent):\n{status_line(suspended)}\n"
-                                      f"Bot taxminan har 5 daqiqada tekshiryapti.\n{TARGET_URL}",
+                                      f"Bot har 10 daqiqada tekshiryapti.\n{TARGET_URL}",
                                  reply_to=post.get("message_id")):
                 return  # offset surilmaydi - keyingi safar yana javob beriladi
         state["tg_offset"] = upd["update_id"] + 1
