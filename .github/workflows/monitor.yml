@@ -11,6 +11,9 @@ on:
   schedule:
     - cron: "17 */2 * * *"   # zaxira: har 2 soatda (zanjir ishlayotgan bo'lsa, navbatda kutib turadi)
   workflow_dispatch:          # qo'lda ishga tushirish tugmasi va zanjirning davomi
+  push:                       # bot kodi yangilanganda darhol ishga tushsin
+    branches: [main]
+    paths: [".github/workflows/monitor.yml", "monitor.py"]
 
 permissions:
   contents: write   # state.json ni saqlash uchun
